@@ -264,6 +264,22 @@ characteristic mass `4 pi rho_0 r_s^3`, Odisseo's convention, and `r_s`),
 `Hernquist` (`M`, `a`) and their sum, `CompositePotential`, whose args is a dict
 of the components' parameters. `G = 1` (code units) unless given.
 
+`LongMuraliBar` is a rotating bar: a uniform needle of mass `M` and half-length `a`,
+Plummer-softened by `c = q a` (the `b = 0` member of Long & Murali 1992,
+[doi:10.1086/171764](https://doi.org/10.1086/171764)), whose major axis is at
+`phi0 + omega_b t + omega_b_dot t^2 / 2` from `x`. All six parameters are traced. It
+reads `time`, so a rollout with it needs a time leaf
+(`initialize_block_state(..., time=0.0)`); for a steady bar (`omega_b_dot = 0`) the
+Jacobi energy `E - omega_b L_z` is conserved.
+
+```python
+from nornax.potentials import LongMuraliBar, LongMuraliBarParams
+
+barred = CompositePotential(galaxy=galaxy, bar=LongMuraliBar())
+theta = {"galaxy": theta, "bar": LongMuraliBarParams(
+    omega_b=0.25, omega_b_dot=0.0, M=0.2, a=1.5, q=0.3, phi0=0.4)}
+```
+
 ```python
 from nornax.potentials import (
     NFW, CompositePotential, MiyamotoNagai, MiyamotoNagaiParams, NFWParams,
