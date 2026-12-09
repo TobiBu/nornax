@@ -533,16 +533,19 @@ class LongMuraliBar:
         Vec3
             The acceleration, ``(N, 3)``, in the positions' dtype.
         """
-        gm, a, cos, sin, xb, yb, z, tp, tm = self._bar_frame(positions, time, args)
+        gm, a, cos, sin, xb, _, _, tp, tm = self._bar_frame(positions, time, args)
         p = tp + tm
         k = -2 * gm / (tp * tm)
-        acc_xb = k * xb / p
-        perp = k * p / ((p - 2 * a) * (p + 2 * a))
-        acc_yb = perp * yb
-        return jnp.stack(
-            [cos * acc_xb - sin * acc_yb, sin * acc_xb + cos * acc_yb, perp * z],
-            axis=-1,
-        )
+        p2_4a2 = (p - 2 * a) * (p + 2 * a)
+        # bar frame: (k x' / p, perp y', perp z); as perp * positions plus the
+        # along-axis remainder (k / p - perp) x' e = -4 a^2 k x' / (p (P^2 - 4a^2)) e,
+        # e = (cos, sin, 0). One product, not a stack of rotated columns: with
+        # MiyamotoNagai's stacked output in the same scan, XLA CPU (jaxlib 0.12)
+        # fused the stacked form 5-15x slower; this form is not slower on 0.10.
+        perp = k * p / p2_4a2
+        along = -4 * a * a * k * xb / (p * p2_4a2)
+        axis = jnp.stack([cos, sin, jnp.zeros_like(cos)])
+        return perp[:, None] * positions + along[:, None] * axis
 
     def potential(self, positions: Vec3, time: Any, args: Any) -> PerParticle:
         """The potential ``Phi`` at ``positions`` and ``time``.
