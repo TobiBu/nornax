@@ -10,8 +10,10 @@ differentiable like any argument. A potential is an
 * ``field.potential(positions, time, args) -> (N,)`` is ``Phi`` per particle (for
   energies: a particle's external potential energy is ``m_i Phi(x_i)``).
 
-``time`` is accepted and ignored (every profile here is static), so a state
-without a time leaf (``time=None``) works.
+The static profiles accept ``time`` and ignore it, so a state without a time
+leaf (``time=None``) works with them. :class:`LongMuraliBar` rotates and reads
+``time``: a rollout that uses it needs a time leaf (``initialize_block_state(...,
+time=0.0)``), and ``time=None`` raises.
 
 **Parameters and units.** ``args`` is the component's parameter ``NamedTuple``
 (:class:`MiyamotoNagaiParams`, :class:`NFWParams`, :class:`HernquistParams`) or
@@ -33,6 +35,13 @@ for kpc, km/s and solar masses.
   no ``ln(1 + c) - c / (1 + c)`` normalisation). Convert a virial mass with
   :func:`nfw_mass_from_virial`.
 * Hernquist bulge (``M``, ``a``): ``Phi = -G M / (r + a)``, the total mass ``M``.
+* Rotating bar (``omega_b``, ``omega_b_dot``, ``M``, ``a``, ``q``, ``phi0``):
+  :class:`LongMuraliBar`, a uniform needle of mass ``M`` and half-length ``a``,
+  Plummer-softened by ``c = q a`` (Long & Murali 1992, doi:10.1086/171764, their
+  ``b = 0`` member), turning rigidly about ``z`` with angle
+  ``phi0 + omega_b t + omega_b_dot t^2 / 2`` (:func:`bar_angle`). Finite
+  everywhere for ``q > 0``; for ``omega_b_dot = 0`` a test particle's Jacobi
+  energy ``E - omega_b L_z`` is conserved.
 * :class:`CompositePotential`: the sum of named components; its ``args`` is a
   dict of the components' parameters under the same names.
 
@@ -424,6 +433,168 @@ class Hernquist:
         return gm, _as(_get(args, "a"), positions)
 
 
+class LongMuraliBarParams(NamedTuple):
+    """Parameters of :class:`LongMuraliBar`.
+
+    Attributes
+    ----------
+    omega_b : Any
+        The pattern speed ``Omega_b`` at ``t = 0`` (positive: rotating with
+        positive ``L_z``, counter-clockwise seen from ``+z``).
+    omega_b_dot : Any
+        Its rate of change ``dOmega_b/dt``; the bar's angle is
+        ``phi0 + omega_b t + omega_b_dot t^2 / 2``. ``0`` for a steady bar.
+    M : Any
+        The bar's total mass (its amplitude).
+    a : Any
+        The half-length of the needle along the bar's major axis.
+    q : Any
+        The axis ratio ``c / a`` of the softening length ``c`` to the half-length
+        (``q > 0``; small ``q`` is a thin needle, ``q >~ 1`` nearly spherical).
+    phi0 : Any
+        The bar's angle from the ``x`` axis at ``t = 0``, in radians.
+    """
+
+    omega_b: Any
+    omega_b_dot: Any
+    M: Any
+    a: Any
+    q: Any
+    phi0: Any
+
+
+def bar_angle(time: Any, args: Any) -> Any:
+    """The bar's major-axis angle from ``x``: ``phi0 + Omega_b t + Omega_b_dot t^2 / 2``.
+
+    Parameters
+    ----------
+    time : Any
+        The time (a scalar).
+    args : Any
+        :class:`LongMuraliBarParams` or a mapping with its keys.
+
+    Returns
+    -------
+    Any
+        The angle in radians.
+    """
+    return (
+        _get(args, "phi0")
+        + _get(args, "omega_b") * time
+        + 0.5 * _get(args, "omega_b_dot") * time * time
+    )
+
+
+@dataclass(frozen=True)
+class LongMuraliBar:
+    """A rotating Long & Murali (1992) bar: a softened uniform needle in the plane.
+
+    In the bar's frame (major axis along ``x'``) the potential is that of a uniform
+    rod of mass ``M`` from ``x' = -a`` to ``a``, Plummer-softened by ``c = q a``::
+
+        Phi = -G M / (2 a) ln[(T_+ + T_- + 2 a) / (T_+ + T_- - 2 a)],
+        T_pm = sqrt((a pm x')^2 + y'^2 + z^2 + c^2),
+
+    the member ``b = 0`` of the family of Long & Murali (1992), *Analytical
+    potentials for barred galaxies*, ApJ 397, 44, doi:10.1086/171764 (their
+    ``b`` thickens the needle into a Miyamoto-Nagai-like slab; here the single
+    shape parameter is ``c / a``). The density is prolate about the bar's axis,
+    finite everywhere for ``q > 0``, and the far field tends to ``-G M / r``.
+
+    The bar rotates rigidly about ``z``: its axis is at :func:`bar_angle`
+    ``phi0 + Omega_b t + Omega_b_dot t^2 / 2`` from ``x``. For ``Omega_b_dot = 0``
+    the Jacobi energy ``E - Omega_b L_z`` of a test particle is conserved.
+    Called as an external field with :class:`LongMuraliBarParams` (or a mapping
+    with its keys) as ``args``; unlike the static profiles it **needs** ``time``
+    (``None`` raises).
+
+    Attributes
+    ----------
+    G : float
+        The gravitational constant (code units: ``1``).
+    """
+
+    G: float = 1.0
+
+    def __call__(self, positions: Vec3, time: Any, args: Any) -> Vec3:
+        """The acceleration ``-grad Phi`` at ``positions`` and ``time``.
+
+        Parameters
+        ----------
+        positions : Vec3
+            Where to evaluate, ``(N, 3)``.
+        time : Any
+            The time (a scalar), which sets the bar's angle.
+        args : Any
+            :class:`LongMuraliBarParams` or a mapping with its keys.
+
+        Returns
+        -------
+        Vec3
+            The acceleration, ``(N, 3)``, in the positions' dtype.
+        """
+        gm, a, cos, sin, xb, _, _, tp, tm = self._bar_frame(positions, time, args)
+        p = tp + tm
+        k = -2 * gm / (tp * tm)
+        p2_4a2 = (p - 2 * a) * (p + 2 * a)
+        # bar frame: (k x' / p, perp y', perp z); as perp * positions plus the
+        # along-axis remainder (k / p - perp) x' e = -4 a^2 k x' / (p (P^2 - 4a^2)) e,
+        # e = (cos, sin, 0). One product, not a stack of rotated columns: with
+        # MiyamotoNagai's stacked output in the same scan, XLA CPU (jaxlib 0.12)
+        # fused the stacked form 5-15x slower; this form is not slower on 0.10.
+        perp = k * p / p2_4a2
+        along = -4 * a * a * k * xb / (p * p2_4a2)
+        axis = jnp.stack([cos, sin, jnp.zeros_like(cos)])
+        return perp[:, None] * positions + along[:, None] * axis
+
+    def potential(self, positions: Vec3, time: Any, args: Any) -> PerParticle:
+        """The potential ``Phi`` at ``positions`` and ``time``.
+
+        Parameters
+        ----------
+        positions : Vec3
+            Where to evaluate, ``(N, 3)``.
+        time : Any
+            The time (a scalar), which sets the bar's angle.
+        args : Any
+            :class:`LongMuraliBarParams` or a mapping with its keys.
+
+        Returns
+        -------
+        PerParticle
+            ``Phi``, ``(N,)``, in the positions' dtype.
+        """
+        gm, a, _, _, _, _, _, tp, tm = self._bar_frame(positions, time, args)
+        # ln((P + 2a) / (P - 2a)) as log1p: P >> 2a far out
+        return -gm / (2 * a) * jnp.log1p(4 * a / (tp + tm - 2 * a))
+
+    def _bar_frame(self, positions: Vec3, time: Any, args: Any) -> tuple[Any, ...]:
+        """``(G M, a, cos, sin, x', y', z, T_+, T_-)`` in the positions' dtype."""
+        if time is None:
+            raise ValueError(
+                "LongMuraliBar needs the time (the bar rotates); the state has no "
+                "time leaf -- seed one, e.g. initialize_block_state(..., time=0.0)"
+            )
+        gm = _as(self.G, positions) * _as(_get(args, "M"), positions)
+        a = _as(_get(args, "a"), positions)
+        c = _as(_get(args, "q"), positions) * a
+        angle = bar_angle(
+            _as(time, positions),
+            {
+                k: _as(_get(args, k), positions)
+                for k in ("phi0", "omega_b", "omega_b_dot")
+            },
+        )
+        cos, sin = jnp.cos(angle), jnp.sin(angle)
+        x, y, z = positions[:, 0], positions[:, 1], positions[:, 2]
+        xb = cos * x + sin * y
+        yb = cos * y - sin * x
+        s2 = yb * yb + z * z + c * c
+        tp = jnp.sqrt((a + xb) ** 2 + s2)
+        tm = jnp.sqrt((a - xb) ** 2 + s2)
+        return gm, a, cos, sin, xb, yb, z, tp, tm
+
+
 @dataclass(frozen=True, init=False)
 class CompositePotential:
     """The sum of named potentials; ``args`` maps each name to its parameters.
@@ -525,9 +696,12 @@ __all__ = [
     "G_KPC_KMS_MSUN",
     "Hernquist",
     "HernquistParams",
+    "LongMuraliBar",
+    "LongMuraliBarParams",
     "MiyamotoNagai",
     "MiyamotoNagaiParams",
     "NFW",
     "NFWParams",
+    "bar_angle",
     "nfw_mass_from_virial",
 ]
